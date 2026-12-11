@@ -294,11 +294,9 @@ def fetch_coupon():
         if header is None:
             header = h
         elif h != header:
-            # 列番号で読むので、タブごとに列構成が違うと混ぜられない
-            print(f"  [WARN] {tab_code} の列構成が他のタブと違うため読みません")
-            errors.append(f"{tab_code}:列構成不一致")
-            continue
-        sheets.append((tab_code, rows[1:]))
+            # 2026-12-11: 列構成が違うタブも、タブごとに列名で列を引いて読む（L3TRYD が落ちていた）
+            print(f"  {tab_code} は列構成が他のタブと違います（列名で読みます）")
+        sheets.append((tab_code, h, rows[1:]))
 
     if header is None or not sheets:
         return {"error": "取得失敗", "detail": ("; ".join(errors) or "全タブが空です")[:200]}
@@ -308,6 +306,22 @@ def fetch_coupon():
             if n in header:
                 return header.index(n)
         return -1
+
+    def cols_of(hdr):
+        def c(*names):
+            for n in names:
+                if n in hdr:
+                    return hdr.index(n)
+            return -1
+        return {"snap": c("取得日"), "in": c("コード入力日時"),
+                "used": c("Trialチケット使用"), "use1": c("初回使用日時"),
+                "trn": c("初回使用トーナメント"),
+                "rest": c("未使用Trial枚数(現在)", "未使用Trial枚数（現在）", "未使用Trial枚数"),
+                "code": c("コード", "クーポンコード", "コード名"),
+                "uid": c("UID", "uid", "ユーザーID", "ユーザーUID", "ユーザーId", "user_id"),
+                "made": c("アカウント作成日時", "アカウント作成日"),
+                "relog": c("コード入力14日後以降の再ログイン", "コード入力14日後以降の再ﾛｸﾞｲﾝ")}
+    tab_cols = {tc: cols_of(h) for tc, h, _ in sheets}
 
     i_snap = col("取得日")
     i_in   = col("コード入力日時")
@@ -334,13 +348,14 @@ def fetch_coupon():
     # ⚠ 取得日は**タブごとに**見る。片方のタブだけ更新が遅れていても、そのタブの最新は拾う。
     #   （全タブ共通の最新日で切ると、遅れたタブのぶんが丸ごと落ちます）
     body, all_snaps = [], set()          # body は (コード, 行) の組
-    for tab_code, tab_rows in sheets:
-        snaps = sorted({cell(r, i_snap) for r in tab_rows if cell(r, i_snap)})
+    for tab_code, _h, tab_rows in sheets:
+        j = tab_cols[tab_code]["snap"]
+        snaps = sorted({cell(r, j) for r in tab_rows if cell(r, j)})
         if not snaps:
             print(f"  [WARN] {tab_code} の取得日が読めません")
             continue
         all_snaps.update(snaps)
-        body += [(tab_code, r) for r in tab_rows if cell(r, i_snap) == snaps[-1]]
+        body += [(tab_code, r) for r in tab_rows if cell(r, j) == snaps[-1]]
     if not body:
         return {"error": "取得日が読めません"}
     latest = max(all_snaps)
@@ -362,7 +377,11 @@ def fetch_coupon():
     relogin = {}
     made_dates = []           # アカウント作成日（いちばん古い日を出すためだけに使う）
 
+    has_uid = any(c["uid"] >= 0 for c in tab_cols.values())
     for tab_code, r in body:
+        tc = tab_cols[tab_code]
+        i_in, i_used, i_use1, i_trn = tc["in"], tc["used"], tc["use1"], tc["trn"]
+        i_rest, i_code, i_uid, i_made, i_relog = tc["rest"], tc["code"], tc["uid"], tc["made"], tc["relog"]
         # コードはタブ名を使う。将来コード列が入ったら、そちらを優先する
         rcode = cell(r, i_code) or tab_code
         total += 1
@@ -440,7 +459,6 @@ def fetch_coupon():
             if uid:
                 b["uids"].add(uid)
 
-    has_uid = i_uid >= 0
     # 人数は UID 列があるときだけ出す。無ければ null（「わからない」を 0 と書かない）
     def people_of(s):
         return len(s) if has_uid else None
@@ -450,7 +468,7 @@ def fetch_coupon():
         "snapshot_count":  len(all_snaps),      # 何日分たまっているか
         "has_code_column": True,                # コードはタブ名から取れている（2026-08-14〜）
         "tabs_auto":       tabs_auto,           # タブを自動列挙できたか。false なら COUPON_TABS 頼み
-        "codes_read":      [c for c, _ in sheets],   # 実際に読めたタブ＝コード。欠けに気づくため
+        "codes_read":      [c for c, _h, _ in sheets],   # 実際に読めたタブ＝コード。欠けに気づくため
         "read_errors":     errors,              # 読めなかったタブ（空なら全部読めている）
         "skipped_tabs":    skipped,             # 対象外として飛ばしたタブ（集計タブなど）
         "has_uid_column":  has_uid,             # UID 列が無いと人数を出せない
@@ -465,13 +483,13 @@ def fetch_coupon():
         "lag_buckets":     [{"label": k, "count": v} for k, v in lag.items() if v],
         # ↓ 2026-08-14 に増えた2列。列が無いシートでは null（0 と書かない）
         "signup_lag_buckets": ([{"label": k, "count": v} for k, v in signup_lag.items()]
-                               if i_made >= 0 else None),
+                               if any(c["made"] >= 0 for c in tab_cols.values()) else None),
         # ⚠ いちばん古いアカウント作成日。ここに固まっていたら「サービス開始日」であって
         #   「その日に新規登録した」とは限らない。長い側の差は上限として読むこと
         "account_oldest":  (min(made_dates) if made_dates else None),
         "relogin":         ([{"label": k, "count": v} for k, v in
                              sorted(relogin.items(), key=lambda x: -x[1])]
-                            if i_relog >= 0 else None),
+                            if any(c["relog"] >= 0 for c in tab_cols.values()) else None),
         "tournaments":     sorted(({"name": k, "count": v} for k, v in trn.items()),
                                  key=lambda x: -x["count"]),
         "by_code":         sorted(({"code": b["code"], "entries": b["entries"],
